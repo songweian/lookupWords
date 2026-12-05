@@ -124,8 +124,6 @@ struct PolygonOffsetTests {
         ]
         let expanded = try PolygonOffset.offset(polygon: square, delta: 10, joinType: .round)
         let outer = try #require(expanded.first)
-        let box = Quad(rect: .zero)  // 仅占位，确保类型可用
-        _ = box
         let area = abs(PolygonOffset.signedArea(outer))
         // 圆角外扩：100x100 → 大致 120x120 减去四角圆角，面积在 14000~14500 之间。
         #expect(area > 14_000)
