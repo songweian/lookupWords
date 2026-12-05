@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>zh_CN</string>
+
+	<key>CFBundleExecutable</key>
+	<string>PixPin</string>
+
+	<key>CFBundleIdentifier</key>
+	<string>com.pixpin.ocr</string>
+
+	<key>CFBundleName</key>
+	<string>PixPin</string>
+
+	<key>CFBundleDisplayName</key>
+	<string>PixPin</string>
+
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+
+	<key>CFBundleShortVersionString</key>
+	<string>0.1.0</string>
+
+	<key>CFBundleVersion</key>
+	<string>1</string>
+
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+
+	<!-- 菜单栏驻留应用：不进 Dock、不建主窗口。 -->
+	<key>LSUIElement</key>
+	<true/>
+
+	<key>NSHighResolutionCapable</key>
+	<true/>
+
+	<!--
+	  ScreenCaptureKit 必需。这段字符串必须出现在 .app 的 Info.plist 里，
+	  裸 `swift run` 没有 bundle，系统不会弹出屏幕录制授权对话框。
+	-->
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>PixPin 需要录制屏幕内容，才能截取你框选的画面并在本地识别其中的文字。所有画面只停留在内存中，不会上传。</string>
+
+	<!-- 全局快捷键走 NSEvent 全局监听时需要辅助功能授权。 -->
+	<key>NSAppleEventsUsageDescription</key>
+	<string>PixPin 需要监听全局快捷键，以便在任意应用中唤起截图。</string>
+
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+
+	<key>NSSupportsAutomaticTermination</key>
+	<false/>
+
+	<key>NSSupportsSuddenTermination</key>
+	<false/>
+</dict>
+</plist>

@@ -1,0 +1,19 @@
+# SwiftPM
+/.build/
+/.swiftpm/
+Package.resolved
+*.xcodeproj
+*.xcworkspace
+
+# 第三方二进制：ONNX Runtime dylib，用 Scripts/fetch_onnxruntime.sh 取
+/Vendor/
+
+# 模型权重：用 Scripts/download_models.sh 取
+/Models/
+
+# 打包产物
+/*.app
+/build/
+
+# macOS
+.DS_Store
