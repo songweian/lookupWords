@@ -2,8 +2,8 @@
 //  Models.swift
 //  PixPin
 //
-//  ⚠️ 共享类型契约 —— capture / ocr / overlay 三条链路都对着这些类型写代码。
-//  本文件里的类型名、字段名、顶点顺序和坐标系约定一旦敲定就不要再改；
+//  ⚠️ 共享类型契约 —— 抓帧、识别、覆盖层三条链路都对着这些类型写代码。
+//  类型名、字段名、顶点顺序和坐标系约定不要再改；
 //  需要扩展时只增加新成员，不要重命名或调整既有语义。
 //
 
@@ -111,9 +111,10 @@ public struct CharBox: Sendable, Hashable, Codable {
 
     /// 文本框的四点坐标。
     ///
-    /// **坐标系：裁剪前的整屏物理像素，左上角为原点，Y 轴向下。**
-    /// 也就是说检测时加的 `cropPadding` 留白和选区偏移都已经减掉 / 加回，
-    /// 消费方（overlay）只需要再经 `CoordinateMapper.pixelToLogical` 换成 AppKit 逻辑点。
+    /// **坐标系：选区局部物理像素，左上角为原点，Y 轴向下，已减掉检测留白。**
+    /// 引擎只拿得到裁剪图和留白大小，看不到选区在屏幕上的位置，所以原点就是选区左上角。
+    /// 消费方（overlay）先加上选区原点换到整屏像素，再经
+    /// `CoordinateMapper.pixelToLogical` 换成 AppKit 逻辑点，见 ``TextLayout``。
     public var quad: Quad
 
     /// CTC 解码得到的置信度，0...1。
@@ -135,7 +136,7 @@ public struct TextLine: Sendable, Hashable, Codable {
     /// 行内热区，已按阅读顺序（从左到右）排好。
     public var chars: [CharBox]
 
-    /// 整行的四点框，坐标系同 ``CharBox/quad``（整屏物理像素，左上原点）。
+    /// 整行的四点框，坐标系同 ``CharBox/quad``（选区局部物理像素，左上原点）。
     public var quad: Quad
 
     /// 整行文本。汉字直接拼接，英文单词之间按需补空格，与 `chars` 的内容一致。

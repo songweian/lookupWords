@@ -7,6 +7,18 @@
 
 import AppKit
 
+if CommandLine.arguments.dropFirst().first == "--vision-once" {
+    let path = CommandLine.arguments.dropFirst(2).first ?? ""
+    let padding = Int(CommandLine.arguments.dropFirst(3).first ?? "") ?? 0
+    do {
+        try VisionEngine.runWorker(imagePath: path, padding: padding)
+        exit(0)
+    } catch {
+        fputs(String(describing: error) + "\n", stderr)
+        exit(1)
+    }
+}
+
 let application = NSApplication.shared
 let delegate = AppDelegate()
 

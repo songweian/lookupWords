@@ -2,7 +2,7 @@
 //  DetectionConfig.swift
 //  PixPin
 //
-//  ⚠️ 共享类型契约。所有可调旋钮集中在这里，ocr agent 读它，overlay agent 不要改它。
+//  ⚠️ 共享类型契约。所有可调旋钮集中在这里；各处只读，不要就地改默认值。
 //
 
 import Foundation
@@ -64,7 +64,7 @@ public struct DetectionConfig: Sendable, Hashable, Codable {
     public static let `default` = DetectionConfig()
 }
 
-/// 覆盖层的外观与交互常量。overlay agent 可以继续往里加字段。
+/// 覆盖层的外观与交互常量。纯外观的那些在 Overlay/OverlayStyle+Chrome.swift 里补成计算属性。
 public struct OverlayStyle: Sendable, Hashable {
     /// 划词高亮的不透明度，配合 `NSColor.systemBlue` 使用。
     public var highlightAlpha: CGFloat = 0.28
