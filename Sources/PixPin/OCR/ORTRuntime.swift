@@ -38,7 +38,9 @@ public enum ORTError: Error, CustomStringConvertible, Sendable {
     public var description: String {
         switch self {
         case .runtimeUnavailable(let searched, let underlying):
-            var text = "找不到 libonnxruntime.dylib，试过：\n  - " + searched.joined(separator: "\n  - ")
+            // 第一行是给工具栏的短句；完整搜索路径留在后面，日志里看得到。
+            var text = "找不到 libonnxruntime.dylib"
+            text += "\n试过：\n  - " + searched.joined(separator: "\n  - ")
             if let underlying { text += "\ndlopen: \(underlying)" }
             text += "\n跑一下 Scripts/fetch_onnxruntime.sh，或设置 PIXPIN_ORT_DYLIB 环境变量。"
             return text
@@ -116,17 +118,26 @@ public enum ORTRuntime {
             var loadedPath = ""
             var lastError: String?
 
+            var blockingError: String?
             for path in candidates {
                 if let h = dlopen(path, RTLD_NOW | RTLD_LOCAL) {
                     handle = h
                     loadedPath = path
                     break
                 }
-                lastError = dlerror().map { String(cString: $0) }
+                let message = dlerror().map { String(cString: $0) }
+                lastError = message
+                // 后面的候选经常只是「文件不存在」。签名 / Team ID 这类才是真正挡住加载的原因。
+                if let message, blockingError == nil, !ORTRuntime.isMissingFile(message) {
+                    blockingError = message
+                }
             }
 
             guard let handle else {
-                return .failure(.runtimeUnavailable(searched: candidates, underlying: lastError))
+                return .failure(.runtimeUnavailable(
+                    searched: candidates,
+                    underlying: blockingError ?? lastError
+                ))
             }
 
             guard let symbol = dlsym(handle, "OrtGetApiBase") else {
@@ -163,7 +174,11 @@ public enum ORTRuntime {
 
     /// dlopen 依次尝试的路径。
     ///
-    /// 顺序：显式环境变量 → .app 的 Frameworks → 开发期的 Vendor 目录 → 系统默认搜索。
+    /// 顺序：`PIXPIN_ORT_DYLIB` → `.app` 的 Frameworks → 仓库 `Vendor/onnxruntime`
+    /// （含 `#filePath` 回仓库根；DerivedData 裸进程上溯可执行文件到不了仓库）
+    /// → 可执行文件旁边 → `@rpath` / dyld 默认搜索。
+    ///
+    /// 每个目录都会先试 `libonnxruntime.dylib`，再试 `libonnxruntime.*.dylib`。
     public static var searchPaths: [String] {
         var paths: [String] = []
 
@@ -173,28 +188,79 @@ public enum ORTRuntime {
 
         // 打包后的 .app：Contents/MacOS/PixPin 旁边的 Contents/Frameworks/。
         if let frameworks = Bundle.main.privateFrameworksPath {
-            paths.append(frameworks + "/libonnxruntime.dylib")
+            appendLibraries(in: frameworks, to: &paths)
         }
-
-        // 开发期裸跑：.build/<triple>/<config>/PixPin → 仓库根 → Vendor/onnxruntime/lib。
         let executableDir = URL(fileURLWithPath: CommandLine.arguments.first ?? "")
             .resolvingSymlinksInPath()
             .deletingLastPathComponent()
+        appendLibraries(
+            in: executableDir.deletingLastPathComponent().appendingPathComponent("Frameworks").path,
+            to: &paths
+        )
+
+        // `#filePath` 编进二进制，Xcode DerivedData 里也能回到仓库。
+        if let sourceTree = sourceTreeVendorDirectory {
+            appendLibraries(in: sourceTree, to: &paths)
+        }
         var ancestor = executableDir
         for _ in 0..<6 {
-            paths.append(ancestor.appendingPathComponent("Vendor/onnxruntime/lib/libonnxruntime.dylib").path)
+            appendLibraries(in: ancestor.appendingPathComponent("Vendor/onnxruntime/lib").path, to: &paths)
             ancestor.deleteLastPathComponent()
         }
-        paths.append(FileManager.default.currentDirectoryPath + "/Vendor/onnxruntime/lib/libonnxruntime.dylib")
+        appendLibraries(
+            in: FileManager.default.currentDirectoryPath + "/Vendor/onnxruntime/lib",
+            to: &paths
+        )
+
+        appendLibraries(in: executableDir.path, to: &paths)
 
         // 交给 dyld 按 @rpath / DYLD_LIBRARY_PATH / 系统目录找。
         paths.append("@rpath/libonnxruntime.dylib")
         paths.append("libonnxruntime.dylib")
-        paths.append("/opt/homebrew/lib/libonnxruntime.dylib")
-        paths.append("/usr/local/lib/libonnxruntime.dylib")
+        appendLibraries(in: "/opt/homebrew/lib", to: &paths)
+        appendLibraries(in: "/usr/local/lib", to: &paths)
 
         var seen = Set<String>()
         return paths.filter { seen.insert($0).inserted }
+    }
+
+    /// 一个目录里要尝试的库文件名。目录不存在时仍返回无版本号的名字，方便报错列出搜过的位置。
+    static func libraryFileNames(in directory: String) -> [String] {
+        let canonical = "libonnxruntime.dylib"
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: directory) else {
+            return [canonical]
+        }
+        let versioned = entries.filter { name in
+            name.hasPrefix("libonnxruntime.") && name.hasSuffix(".dylib")
+        }.sorted()
+        return [canonical] + versioned
+    }
+
+    /// 本文件的编译期路径向上找到含 `Package.swift` 的目录，再取 `Vendor/onnxruntime/lib`。
+    private static var sourceTreeVendorDirectory: String? {
+        var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let manager = FileManager.default
+        for _ in 0..<8 {
+            if manager.fileExists(atPath: directory.appendingPathComponent("Package.swift").path) {
+                return directory.appendingPathComponent("Vendor/onnxruntime/lib").standardizedFileURL.path
+            }
+            let parent = directory.deletingLastPathComponent()
+            if parent.path == directory.path { return nil }
+            directory = parent
+        }
+        return nil
+    }
+
+    private static func appendLibraries(in directory: String, to paths: inout [String]) {
+        let dir = URL(fileURLWithPath: directory).standardizedFileURL.path
+        for name in libraryFileNames(in: dir) {
+            paths.append(dir + "/" + name)
+        }
+    }
+
+    /// dyld 在文件根本不存在时的报错。其它失败（签名、Team ID）要单独留下来。
+    private static func isMissingFile(_ message: String) -> Bool {
+        message.contains("no such file") || message.contains("image not found")
     }
 
     /// 拿到 `OrtApi` 函数表。第一次调用会 dlopen，之后走缓存（含失败缓存）。

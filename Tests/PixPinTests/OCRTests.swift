@@ -886,6 +886,86 @@ struct VisionEngineTests {
     }
 }
 
+@Suite("模型目录")
+struct ModelBundleLocationTests {
+
+    /// 从测试源文件向上找仓库根，不走 `ModelBundle` 自己的实现，避免和被测代码共用同一个 bug。
+    private func repositoryRoot() -> URL? {
+        var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let manager = FileManager.default
+        for _ in 0..<8 {
+            if manager.fileExists(atPath: directory.appendingPathComponent("Package.swift").path) {
+                return directory
+            }
+            let parent = directory.deletingLastPathComponent()
+            if parent.path == directory.path { return nil }
+            directory = parent
+        }
+        return nil
+    }
+
+    @Test("从源码树定位仓库根 Models，不依赖工作目录")
+    func findsRepositoryModelsFromSourceTree() throws {
+        let root = try #require(repositoryRoot())
+        let models = root.appendingPathComponent("Models").standardizedFileURL
+        let candidates = ModelBundle.searchDirectories.map {
+            URL(fileURLWithPath: $0).standardizedFileURL.path
+        }
+        #expect(candidates.contains(models.path))
+        #expect(ModelBundle.unavailableReason.contains(models.path))
+
+        let names = [
+            ModelBundle.FileName.detection,
+            ModelBundle.FileName.classification,
+            ModelBundle.FileName.recognition,
+            ModelBundle.FileName.dictionary,
+        ]
+        let installed = names.allSatisfy { name in
+            FileManager.default.fileExists(atPath: models.appendingPathComponent(name).path)
+        }
+        guard installed else { return }
+
+        let bundle = try #require(ModelBundle.locate(in: models.path))
+        #expect(URL(fileURLWithPath: bundle.detection).lastPathComponent == ModelBundle.FileName.detection)
+        #expect(URL(fileURLWithPath: bundle.recognition).lastPathComponent == ModelBundle.FileName.recognition)
+        #expect(URL(fileURLWithPath: bundle.dictionary).lastPathComponent == ModelBundle.FileName.dictionary)
+        #expect(
+            URL(fileURLWithPath: bundle.classification ?? "").lastPathComponent
+                == ModelBundle.FileName.classification
+        )
+    }
+
+    @Test("临时目录里凑齐文件名就能定位，不读权重内容")
+    func locatesBundleInTemporaryDirectory() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PixPinModelBundle-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        #expect(ModelBundle.locate(in: directory.path) == nil)
+
+        func touch(_ name: String) {
+            FileManager.default.createFile(
+                atPath: directory.appendingPathComponent(name).path,
+                contents: Data()
+            )
+        }
+        touch(ModelBundle.FileName.detection)
+        touch(ModelBundle.FileName.recognition)
+        touch(ModelBundle.FileName.dictionary)
+
+        let partial = try #require(ModelBundle.locate(in: directory.path))
+        #expect(partial.classification == nil)
+
+        touch(ModelBundle.FileName.classification)
+        let complete = try #require(ModelBundle.locate(in: directory.path))
+        #expect(complete.detection.hasSuffix(ModelBundle.FileName.detection))
+        #expect(complete.recognition.hasSuffix(ModelBundle.FileName.recognition))
+        #expect(complete.dictionary.hasSuffix(ModelBundle.FileName.dictionary))
+        #expect(complete.classification?.hasSuffix(ModelBundle.FileName.classification) == true)
+    }
+}
+
 /// 真模型测试用到的夹具：定位模型、渲染测试图。
 enum RealModelFixture {
 

@@ -7,6 +7,7 @@
 //
 
 import CoreGraphics
+import Foundation
 import Testing
 
 @testable import PixPin
@@ -216,6 +217,55 @@ struct ORTRuntimeTests {
         #expect(ORTTensor(data: [1, 2, 3, 4], shape: [1, 4]).isConsistent)
         #expect(!ORTTensor(data: [1, 2, 3], shape: [1, 4]).isConsistent)
         #expect(ORTTensor(data: [], shape: [1, 3, 48, 320]).elementCount == 46_080)
+    }
+
+    @Test("搜索路径包含源码树 Vendor，不依赖工作目录")
+    func searchPathsIncludeRepositoryVendor() throws {
+        var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let manager = FileManager.default
+        var root: URL?
+        for _ in 0..<8 {
+            if manager.fileExists(atPath: directory.appendingPathComponent("Package.swift").path) {
+                root = directory
+                break
+            }
+            let parent = directory.deletingLastPathComponent()
+            if parent.path == directory.path { break }
+            directory = parent
+        }
+        let rootURL = try #require(root)
+        let vendor = rootURL
+            .appendingPathComponent("Vendor/onnxruntime/lib/libonnxruntime.dylib")
+            .standardizedFileURL
+            .path
+        #expect(ORTRuntime.searchPaths.contains(vendor))
+    }
+
+    @Test("只有带版本号的 dylib 时也会列入搜索")
+    func findsVersionedLibraryName() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("PixPinORT-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+
+        FileManager.default.createFile(
+            atPath: directory.appendingPathComponent("libonnxruntime.1.32.0.dylib").path,
+            contents: Data()
+        )
+        let names = ORTRuntime.libraryFileNames(in: directory.path)
+        #expect(names.first == "libonnxruntime.dylib")
+        #expect(names.contains("libonnxruntime.1.32.0.dylib"))
+    }
+
+    @Test("缺库报错第一行是短句，后面带上搜过的路径")
+    func runtimeUnavailableKeepsShortFirstLine() {
+        let error = ORTError.runtimeUnavailable(
+            searched: ["/tmp/libonnxruntime.dylib"],
+            underlying: "no such file"
+        )
+        let text = String(describing: error)
+        #expect(text.hasPrefix("找不到 libonnxruntime.dylib\n"))
+        #expect(text.contains("/tmp/libonnxruntime.dylib"))
     }
 }
 

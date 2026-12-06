@@ -35,8 +35,12 @@ public struct ModelBundle: Sendable, Hashable {
         public static let dictionary = "ppocr_keys_v1.txt"
     }
 
-    /// 依次搜索的目录：`PIXPIN_MODELS_DIR` → .app 的 Resources/Models → 可执行文件上溯 6 层的
-    /// Models/ → 当前工作目录的 Models/。
+    /// 依次搜索的目录：
+    /// `PIXPIN_MODELS_DIR` → .app 的 Resources/Models → 编译期源码路径回退到的仓库根 Models/
+    /// → 可执行文件上溯 6 层的 Models/ → 当前工作目录的 Models/。
+    ///
+    /// Xcode Run 的产物在 DerivedData，工作目录也不是仓库根，只上溯可执行文件会失败。
+    /// `#filePath` 编进二进制，从本文件往上找 `Package.swift` 才能回到仓库。
     public static var searchDirectories: [String] {
         var directories: [String] = []
 
@@ -45,6 +49,9 @@ public struct ModelBundle: Sendable, Hashable {
         }
         if let resources = Bundle.main.resourceURL {
             directories.append(resources.appendingPathComponent("Models").path)
+        }
+        if let sourceTree = sourceTreeModelsDirectory {
+            directories.append(sourceTree)
         }
 
         var ancestor = URL(fileURLWithPath: CommandLine.arguments.first ?? "")
@@ -57,7 +64,39 @@ public struct ModelBundle: Sendable, Hashable {
         directories.append(FileManager.default.currentDirectoryPath + "/Models")
 
         var seen = Set<String>()
-        return directories.filter { seen.insert($0).inserted }
+        return directories.filter { seen.insert(standardized($0)).inserted }
+    }
+
+    /// 找不到权重时的一行说明。仓库根的 `Models/` 放在最前，工具栏截断后仍能看到它；
+    /// 后面是其余候选，完整列表也会打到日志里。
+    public static var unavailableReason: String {
+        let directories = searchDirectories
+        let lead = sourceTreeModelsDirectory ?? directories.first ?? "（无）"
+        let rest = directories.filter { standardized($0) != standardized(lead) }
+        if rest.isEmpty {
+            return "模型未安装，已搜：\(lead)"
+        }
+        return "模型未安装，已搜：\(lead) | " + rest.joined(separator: " | ")
+    }
+
+    /// 本文件的编译期路径向上找到含 `Package.swift` 的目录，再取它的 `Models/`。
+    /// 目录还不存在也返回这条路径，方便失败时把实际搜过的位置打出来。
+    private static var sourceTreeModelsDirectory: String? {
+        var directory = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+        let manager = FileManager.default
+        for _ in 0..<8 {
+            if manager.fileExists(atPath: directory.appendingPathComponent("Package.swift").path) {
+                return directory.appendingPathComponent("Models").standardizedFileURL.path
+            }
+            let parent = directory.deletingLastPathComponent()
+            if parent.path == directory.path { return nil }
+            directory = parent
+        }
+        return nil
+    }
+
+    private static func standardized(_ path: String) -> String {
+        URL(fileURLWithPath: path).standardizedFileURL.path
     }
 
     /// 在候选目录里找齐 det / rec / 字典（cls 可缺）。全都找不到时返回 nil。
