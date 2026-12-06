@@ -12,7 +12,7 @@
 #   PixPin.app/Contents/Info.plist
 #   PixPin.app/Contents/MacOS/PixPin
 #   PixPin.app/Contents/Frameworks/libonnxruntime.dylib   （Vendor 里有才拷）
-#   PixPin.app/Contents/Resources/models/                 （模型目录，内容由下载脚本填）
+#   PixPin.app/Contents/Resources/Models/                 （模型目录，内容由下载脚本填）
 #
 set -euo pipefail
 
@@ -41,7 +41,7 @@ BINARY="$BIN_DIR/$APP_NAME"
 log "组装 $BUNDLE"
 rm -rf "$BUNDLE"
 mkdir -p "$BUNDLE/Contents/MacOS" \
-         "$BUNDLE/Contents/Resources/models" \
+         "$BUNDLE/Contents/Resources/Models" \
          "$BUNDLE/Contents/Frameworks"
 
 cp "$REPO_ROOT/App/Info.plist" "$BUNDLE/Contents/Info.plist"
@@ -50,8 +50,8 @@ printf 'APPL????' > "$BUNDLE/Contents/PkgInfo"
 
 # 模型权重（Scripts/download_models.sh 的产物，可能还不存在）。
 if [[ -d "$REPO_ROOT/Models" ]]; then
-  log "拷贝 Models/ → Resources/models/"
-  cp -R "$REPO_ROOT/Models/." "$BUNDLE/Contents/Resources/models/"
+  log "拷贝 Models/ → Resources/Models/"
+  cp -R "$REPO_ROOT/Models/." "$BUNDLE/Contents/Resources/Models/"
 else
   warn "Models/ 不存在，打出来的 .app 里没有权重，启动后识别功能不可用。"
 fi
