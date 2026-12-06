@@ -2,8 +2,13 @@
 //  AppDelegate.swift
 //  PixPin
 //
-//  最小可运行的 LSUIElement 应用骨架：菜单栏图标 + 全局快捷键占位。
-//  真正的抓帧与覆盖层由 capture / overlay agent 接进来，接入点都用 TODO 标出。
+//  LSUIElement 应用：菜单栏图标 + Carbon 全局快捷键 + 抓帧 + 覆盖层 + 识别调度。
+//
+//  一次完整流程：
+//    ⇧⌘A / 菜单 → beginCapture → ScreenGrabber 抓整屏（只在内存）
+//      → OverlayController.present 显示定格 → 用户拖拽选区
+//      → mouseUp 当帧画出边框与工具栏 → handleSelection 裁剪 + 提交 OCRScheduler
+//      → 结果异步回来 → OverlayController.applyRecognition 贴热区
 //
 
 import AppKit
@@ -21,22 +26,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 检测与识别的参数。后续可以从 UserDefaults 读。
     var config = DetectionConfig.default
 
+    /// 定格覆盖层。
+    let overlay = OverlayController()
+
     private var statusItem: NSStatusItem?
-    private var hotKeyMonitors: [Any] = []
+    private var hotKey: GlobalHotKey?
+    private var fallbackMonitors: [Any] = []
     private var deliveryTask: Task<Void, Never>?
+
+    /// 抓帧是异步的，防止连按快捷键时抓两次。
+    private var isCapturing = false
+
+    /// 识别整体不可用的原因（模型没下载、ONNX Runtime 缺失等）。
+    ///
+    /// 非 nil 时根本不往调度器提交任务，直接让工具栏显示「识别不可用」——
+    /// 定格、边框、复制全部截图的路径都不受影响。
+    private var recognitionUnavailableReason: String?
 
     // MARK: - NSApplicationDelegate
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        overlay.handler = self
         installStatusItem()
-        installHotKeyMonitors()
+        installHotKey()
+        installRecognitionEngine()
         observeRecognitionResults()
         Self.logger.info("PixPin 启动完成，Clipper2 \(PolygonOffset.clipperVersion, privacy: .public)")
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        hotKeyMonitors.forEach(NSEvent.removeMonitor)
-        hotKeyMonitors.removeAll()
+        hotKey?.invalidate()
+        hotKey = nil
+        fallbackMonitors.forEach(NSEvent.removeMonitor)
+        fallbackMonitors.removeAll()
+        overlay.dismiss()
         deliveryTask?.cancel()
         let scheduler = self.scheduler
         Task { await scheduler.finish() }
@@ -75,14 +98,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - 全局快捷键
 
-    /// ⇧⌘A 的占位实现。
-    ///
-    /// 用 `NSEvent` 全局监听，需要「辅助功能」授权；拿不到授权时静默失效，
-    /// 菜单栏入口仍然可用，不影响开发调试。
-    ///
-    /// TODO(overlay agent): 如果需要在任意应用里可靠触发（包括全屏应用），
-    /// 把这里换成 Carbon `RegisterEventHotKey` 或 `CGEvent` tap。
-    private func installHotKeyMonitors() {
+    /// ⇧⌘A。优先 Carbon `RegisterEventHotKey`（不需要授权、全屏应用里也能触发），
+    /// 注册失败再退回 `NSEvent` 监听（需要辅助功能授权）。
+    private func installHotKey() {
+        do {
+            hotKey = try GlobalHotKey(
+                keyCode: GlobalHotKey.captureKeyCode,
+                modifiers: GlobalHotKey.captureModifiers,
+                displayName: "⇧⌘A"
+            ) { [weak self] in
+                self?.beginCapture(nil)
+            }
+            Self.logger.info("已注册全局快捷键 ⇧⌘A（Carbon）")
+        } catch {
+            Self.logger.error("Carbon 热键注册失败，退回 NSEvent 监听：\(String(describing: error), privacy: .public)")
+            installFallbackMonitors()
+        }
+    }
+
+    private func installFallbackMonitors() {
         let matches: @Sendable (NSEvent) -> Bool = { event in
             event.modifierFlags.intersection(.deviceIndependentFlagsMask) == [.command, .shift]
                 && event.charactersIgnoringModifiers?.lowercased() == "a"
@@ -98,7 +132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard matches(event) else { return }
             fire()
         }) {
-            hotKeyMonitors.append(global)
+            fallbackMonitors.append(global)
         }
 
         if let local = NSEvent.addLocalMonitorForEvents(matching: .keyDown, handler: { event in
@@ -106,7 +140,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             fire()
             return nil
         }) {
-            hotKeyMonitors.append(local)
+            fallbackMonitors.append(local)
+        }
+    }
+
+    // MARK: - 识别引擎
+
+    /// 把调度器的 ``StubOCREngine`` 换成真引擎。
+    ///
+    /// 只读模型目录、不加载权重（三个 session 都是懒加载的），所以启动没有可感知延迟。
+    /// 找不到模型就保留 stub 并记下原因，定格流程照常可用。
+    private func installRecognitionEngine() {
+        do {
+            guard let engine = try PPOCREngine.locating(config: config) else {
+                recognitionUnavailableReason = "模型未安装，先跑 Scripts/download_models.sh"
+                Self.logger.notice("未找到 PP-OCRv4 模型，识别功能关闭")
+                return
+            }
+            let scheduler = self.scheduler
+            Task { await scheduler.setEngine(engine) }
+            Self.logger.info("已启用 PP-OCRv4 引擎")
+        } catch {
+            recognitionUnavailableReason = String(describing: error)
+            Self.logger.error("PP-OCRv4 引擎初始化失败：\(String(describing: error), privacy: .public)")
         }
     }
 
@@ -114,36 +170,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// 截图流程的唯一入口。菜单项和全局快捷键都走这里。
     ///
-    /// TODO(capture agent): 在这里用 `SCShareableContent` + `SCScreenshotManager.captureImage`
-    ///   抓取鼠标所在 `NSScreen` 的整屏 `CGImage`，组装成 ``CapturedFrame``。
-    /// TODO(overlay agent): 拿到 ``CapturedFrame`` 后，为每块屏幕创建无边框全屏
-    ///   `NSWindow` 显示定格画面与选区；鼠标松开时调用 ``handleSelection(frame:pixelRect:)``。
+    /// 抓帧必须在覆盖层出现**之前**完成，否则会把自己的压暗层抓进去。
     @objc func beginCapture(_ sender: Any?) {
-        Self.logger.debug("beginCapture 被触发（尚未接入抓帧与覆盖层）")
+        guard !isCapturing else { return }
+
+        // 已经有定格在屏上就先收起（同时会 cancelAll 掉在途识别）。
+        if overlay.isVisible { overlay.dismiss() }
+
+        let targets = ScreenGrabber.targets()
+        guard !targets.isEmpty else {
+            Self.logger.error("没有可用显示器")
+            return
+        }
+
+        isCapturing = true
+        Task { [weak self] in
+            guard let self else { return }
+            defer { self.isCapturing = false }
+            let outcome = await ScreenGrabber.captureAvailable(targets)
+            guard !outcome.frames.isEmpty else {
+                self.presentCaptureFailure(outcome.error ?? ScreenGrabError.noScreens)
+                return
+            }
+            self.overlay.present(frames: outcome.frames)
+        }
     }
 
-    /// 选区确定后的调度入口。overlay agent 在 `mouseUp` 里调用它。
+    /// 选区确定后的调度入口。``OverlayController`` 在边框画完之后调用它。
     ///
-    /// 这里只负责裁剪 + 提交识别，边框和工具栏必须在调用它**之前**就画出来，
+    /// 这里只负责裁剪 + 提交识别，边框和工具栏已经在调用它**之前**画出来了，
     /// 保证定格是瞬时的、不等推理。
     ///
     /// - Parameters:
     ///   - frame: 整屏抓帧结果。
     ///   - pixelRect: 用户选区在**物理像素**坐标系里的矩形（左上原点，未加留白）。
-    /// - Returns: 本次请求的 generation；覆盖层用它过滤过期结果。
-    @discardableResult
-    func handleSelection(frame: CapturedFrame, pixelRect: CGRect) -> UInt64? {
-        let padded = frame.mapper.clampedPixelRect(pixelRect, padding: config.cropPadding)
-        guard let cropped = frame.cgImage.cropping(to: padded) else {
-            Self.logger.error("选区裁剪失败：\(String(describing: padded), privacy: .public)")
-            return nil
+    func handleSelection(frame: CapturedFrame, pixelRect: CGRect) {
+        // 模型缺失：直接标明识别不可用，不去占用调度器。定格画面保持可用。
+        if let reason = recognitionUnavailableReason {
+            overlay.markRecognitionUnavailable(reason: reason)
+            return
         }
-        // 贴边时真实留白会小于 cropPadding，按实测值传下去。
-        let actualPadding = Int(pixelRect.minX - padded.minX)
+
+        guard let crop = SelectionCrop.make(
+            frame: frame,
+            selection: pixelRect,
+            padding: config.cropPadding
+        ) else {
+            Self.logger.error("选区裁剪失败：\(String(describing: pixelRect), privacy: .public)")
+            overlay.markRecognitionUnavailable(reason: "选区无效")
+            return
+        }
+
+        Self.logger.debug(
+            "提交识别：选区 \(String(describing: crop.selection), privacy: .public) 留白 \(crop.padding)"
+        )
         let scheduler = self.scheduler
-        let image = SendableImage(cropped)
-        Task { await scheduler.submit(image: image.cgImage, padding: actualPadding) }
-        return nil
+        let image = SendableImage(crop.image)
+        let padding = crop.padding
+        Task { await scheduler.submit(image: image.cgImage, padding: padding) }
     }
 
     // MARK: - 结果消费
@@ -161,15 +245,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         switch delivery.outcome {
         case .success(let result):
             Self.logger.debug("gen \(delivery.generation) 识别到 \(result.allChars.count) 个热区")
-            // TODO(overlay agent): 把 result.allChars 经 CoordinateMapper.pixelToLogical
-            //   转成逻辑点后贴到覆盖层上，并启用 I-beam 命中测试。
+            overlay.applyRecognition(result, generation: delivery.generation)
         case .failure(let failure):
             Self.logger.error("gen \(delivery.generation) 识别失败：\(failure.message, privacy: .public)")
-            // TODO(overlay agent): 工具栏标明"识别不可用"，定格画面保持可用。
+            overlay.markRecognitionUnavailable(reason: failure.message)
+        }
+    }
+
+    // MARK: - 失败提示
+
+    /// 抓帧失败基本只有一个原因：没给「屏幕录制」授权。直接把用户送到那一页。
+    private func presentCaptureFailure(_ error: ScreenGrabError) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "无法截取屏幕"
+
+        guard error.looksLikePermissionDenied else {
+            alert.informativeText = error.errorDescription ?? String(describing: error)
+            alert.addButton(withTitle: "好")
+            alert.runModal()
+            return
+        }
+
+        alert.informativeText = """
+            PixPin 还没拿到「屏幕录制」权限。
+            请在「系统设置 → 隐私与安全性 → 屏幕录制」里勾选 PixPin，然后重新触发截图。
+            """
+        alert.addButton(withTitle: "打开系统设置")
+        alert.addButton(withTitle: "取消")
+        if alert.runModal() == .alertFirstButtonReturn,
+           let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
         }
     }
 
     @objc private func quit(_ sender: Any?) {
         NSApp.terminate(nil)
+    }
+}
+
+// MARK: - OverlaySelectionHandling
+
+extension AppDelegate: OverlaySelectionHandling {
+
+    func overlayController(
+        _ controller: OverlayController,
+        didSelect pixelRect: CGRect,
+        in frame: CapturedFrame
+    ) {
+        handleSelection(frame: frame, pixelRect: pixelRect)
+    }
+
+    func overlayControllerDidDismiss(_ controller: OverlayController) {
+        let scheduler = self.scheduler
+        Task { await scheduler.cancelAll() }
     }
 }

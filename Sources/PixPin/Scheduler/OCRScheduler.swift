@@ -2,7 +2,7 @@
 //  OCRScheduler.swift
 //  PixPin
 //
-//  ⚠️ 共享类型契约（骨架）。overlay agent 消费 deliveries()，ocr agent 提供 OCREngine。
+//  ⚠️ 共享类型契约。``AppDelegate`` 消费 deliveries()，``PPOCREngine`` 提供 ``OCREngine``。
 //
 
 import CoreGraphics
