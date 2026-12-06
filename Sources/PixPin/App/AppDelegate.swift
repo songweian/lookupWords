@@ -51,7 +51,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         installHotKey()
         installRecognitionEngine()
         observeRecognitionResults()
-        Self.logger.info("PixPin 启动完成，Clipper2 \(PolygonOffset.clipperVersion, privacy: .public)")
+        let packaged = BundleRelaunch.isRunningPackagedApp ? "PixPin.app" : "裸进程"
+        Self.logger.info(
+            "PixPin 启动完成（\(packaged, privacy: .public)），进程 \(BundleRelaunch.executablePath, privacy: .public)，Clipper2 \(PolygonOffset.clipperVersion, privacy: .public)"
+        )
+        Task { @MainActor in
+            if ScreenCapturePermission.primeAccessOnLaunch() {
+                Self.logger.info("已请求屏幕录制授权")
+            }
+        }
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -153,8 +161,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func installRecognitionEngine() {
         do {
             guard let engine = try PPOCREngine.locating(config: config) else {
-                recognitionUnavailableReason = "模型未安装，先跑 Scripts/download_models.sh"
-                Self.logger.notice("未找到 PP-OCRv4 模型，识别功能关闭")
+                let reason = ModelBundle.unavailableReason
+                recognitionUnavailableReason = reason
+                Self.logger.notice("未找到 PP-OCRv4 模型，识别功能关闭。\(reason, privacy: .public)")
                 return
             }
             let scheduler = self.scheduler
@@ -171,15 +180,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// 截图流程的唯一入口。菜单项和全局快捷键都走这里。
     ///
     /// 抓帧必须在覆盖层出现**之前**完成，否则会把自己的压暗层抓进去。
+    /// 系统授权框也必须先于自己的「无法截取屏幕」：`SCShareableContent` 不会弹窗。
     @objc func beginCapture(_ sender: Any?) {
         guard !isCapturing else { return }
 
         // 已经有定格在屏上就先收起（同时会 cancelAll 掉在途识别）。
         if overlay.isVisible { overlay.dismiss() }
 
+        let path = BundleRelaunch.executablePath
+        Self.logger.info("开始截图，进程 \(path, privacy: .public)")
+
+        // 同步等到系统对话框结束。不要放进后面的 Task，否则自己的 NSAlert 会盖住它。
+        switch ScreenCapturePermission.ensureAccess() {
+        case .granted:
+            break
+        case .skippedNonInteractive:
+            Self.logger.error("非交互进程不申请屏幕录制，进程 \(path, privacy: .public)")
+            return
+        case .notPackagedApp:
+            Self.logger.error("当前进程不是 PixPin.app：\(path, privacy: .public)")
+            presentNotPackagedApp()
+            return
+        case .denied:
+            Self.logger.error("系统已拒绝屏幕录制。进程 \(path, privacy: .public)")
+            presentCaptureFailure(.permissionDenied)
+            return
+        }
+
         let targets = ScreenGrabber.targets()
         guard !targets.isEmpty else {
-            Self.logger.error("没有可用显示器")
+            Self.logger.error("没有可用显示器，进程 \(path, privacy: .public)")
             return
         }
 
@@ -254,8 +284,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: - 失败提示
 
-    /// 抓帧失败基本只有一个原因：没给「屏幕录制」授权。直接把用户送到那一页。
+    /// 抓帧失败。权限问题要等系统已经拒绝之后才走这里，不要盖住系统对话框。
     private func presentCaptureFailure(_ error: ScreenGrabError) {
+        let path = BundleRelaunch.executablePath
+        let packaged = BundleRelaunch.isRunningPackagedApp ? "PixPin.app" : "裸进程"
+        Self.logger.error(
+            "无法截取屏幕（\(packaged, privacy: .public)）：\(String(describing: error), privacy: .public) 进程 \(path, privacy: .public)"
+        )
+
+        if !BundleRelaunch.isRunningPackagedApp {
+            presentNotPackagedApp()
+            return
+        }
+
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = "无法截取屏幕"
@@ -267,16 +308,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        alert.informativeText = """
-            PixPin 还没拿到「屏幕录制」权限。
-            请在「系统设置 → 隐私与安全性 → 屏幕录制」里勾选 PixPin，然后重新触发截图。
+        var detail = """
+            系统已拒绝当前这份签名。列表里勾着的 PixPin 若是旧签名，不会对上这次运行的程序。
+            删掉该条目后再截一次图，等系统弹窗；勾选后退出本应用并重新打开。
+            Xcode 若也在列表里，一并勾上。
             """
+        if !CGPreflightScreenCaptureAccess() {
+            detail += """
+
+
+            若勾选后仍失败，在终端执行（可复制）：
+            \(ScreenCapturePermission.tccResetCommand)
+            然后退出 PixPin，重新 Run，再等系统弹窗。
+            """
+        }
+        alert.informativeText = detail
         alert.addButton(withTitle: "打开系统设置")
         alert.addButton(withTitle: "取消")
+        // macOS 13+：直接打开「隐私与安全性 → 屏幕录制」，不是设置首页。
         if alert.runModal() == .alertFirstButtonReturn,
            let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
             NSWorkspace.shared.open(url)
         }
+    }
+
+    /// 转发没生效，用户还在跑 DerivedData 裸二进制。这种进程不会以「PixPin」出现在列表里。
+    private func presentNotPackagedApp() {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "无法截取屏幕"
+        alert.informativeText = "当前进程不是 PixPin.app。请重新 Run，用菜单栏里的 PixPin 再截一次。"
+        alert.addButton(withTitle: "好")
+        alert.runModal()
     }
 
     @objc private func quit(_ sender: Any?) {

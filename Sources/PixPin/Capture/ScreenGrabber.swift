@@ -23,6 +23,9 @@ public enum ScreenGrabError: Error, LocalizedError, Sendable {
     case displayNotFound(CGDirectDisplayID)
     /// `SCShareableContent` 或 `SCScreenshotManager` 报错，通常是权限问题。
     case captureFailed(String)
+    /// 系统已经拒绝屏幕录制（`CGRequestScreenCaptureAccess` 返回 false，
+    /// 或抓帧报 TCC -3801）。这时才可以出应用自己的对话框。
+    case permissionDenied
 
     public var errorDescription: String? {
         switch self {
@@ -30,6 +33,8 @@ public enum ScreenGrabError: Error, LocalizedError, Sendable {
             return "没有找到可用的显示器"
         case .displayNotFound(let id):
             return "显示器 \(id) 已不可用"
+        case .permissionDenied:
+            return "没有屏幕录制权限"
         case .captureFailed(let message):
             return "屏幕抓取失败：\(message)"
         }
@@ -37,6 +42,7 @@ public enum ScreenGrabError: Error, LocalizedError, Sendable {
 
     /// 是否像是「没授权屏幕录制」。用来决定要不要引导用户去系统设置。
     public var looksLikePermissionDenied: Bool {
+        if case .permissionDenied = self { return true }
         guard case .captureFailed(let message) = self else { return false }
         let lowered = message.lowercased()
         return lowered.contains("declined")
@@ -105,6 +111,12 @@ public enum ScreenGrabber {
     // MARK: - 抓帧
 
     /// 抓一块屏幕的整屏画面。
+    ///
+    /// 这里直接走 `SCShareableContent`。macOS 27 上这条 TCC 请求
+    /// **不会弹系统授权框**（tccd：`kTCCServiceScreenCapture does not allow prompting`），
+    /// 没授权时立刻 -3801。弹窗和登记 bundle 由调用方先做
+    /// ``ScreenCapturePermission/ensureAccess()``，不要在这里用
+    /// `CGPreflightScreenCaptureAccess` 提前返回。
     ///
     /// `scale` 用抓回来的像素宽度实测（`cgImage.width / logicalFrame.width`），
     /// 不信 `backingScaleFactor`：非整数缩放模式下两者不一致。
@@ -206,8 +218,11 @@ public enum ScreenGrabber {
 
         let frames = outcomes.compactMap(\.frame)
         if frames.isEmpty {
+            let executable = BundleRelaunch.executablePath
             for outcome in outcomes where outcome.error != nil {
-                logger.error("抓帧失败：\(String(describing: outcome.error!), privacy: .public)")
+                logger.error(
+                    "抓帧失败：\(String(describing: outcome.error!), privacy: .public) 进程 \(executable, privacy: .public)"
+                )
             }
         }
         return (frames, outcomes.compactMap(\.error).first)

@@ -40,8 +40,8 @@
 	<true/>
 
 	<!--
-	  ScreenCaptureKit 必需。这段字符串必须出现在 .app 的 Info.plist 里，
-	  裸 `swift run` 没有 bundle，系统不会弹出屏幕录制授权对话框。
+	  ScreenCaptureKit 必需。这段字符串只在 .app 的 Info.plist 里生效。
+	  Xcode Run / swift run 的裸二进制会先转到 .build/PixPin.app。
 	-->
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>PixPin 需要录制屏幕内容，才能截取你框选的画面并在本地识别其中的文字。所有画面只停留在内存中，不会上传。</string>

@@ -173,11 +173,10 @@ final class OverlayController: NSObject, OverlayPresenting {
 
     // MARK: - 私有
 
-    /// 失败原因可能是很长的 ONNX 报错，工具栏只放得下一行。
+    /// 失败原因可能是很长的 ONNX 报错。工具栏只用第一行短句，完整路径留在日志里。
     private static func shortened(_ reason: String) -> String {
-        let flattened = reason
-            .replacingOccurrences(of: "\n", with: " ")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let firstLine = reason.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? reason
+        let flattened = firstLine.trimmingCharacters(in: .whitespacesAndNewlines)
         guard flattened.count > 60 else { return flattened }
         return String(flattened.prefix(60)) + "…"
     }

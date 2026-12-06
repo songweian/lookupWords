@@ -517,6 +517,26 @@ struct SelectionOriginTests {
 // MARK: - 辅助
 
 /// 造版面的公共夹具。与 ``TextLayoutTests`` 里的那份结构一致。
+@Suite("屏幕录制授权")
+struct ScreenCapturePermissionTests {
+
+    /// 测试宿主不是 PixPin.app。`ensureAccess` 必须在碰 CoreGraphics 之前返回，
+    /// 否则 `swift test` 会弹出屏幕录制授权。
+    @Test("swift test 不申请屏幕录制")
+    @MainActor
+    func testsDoNotRequestScreenCapture() {
+        #expect(!ScreenCapturePermission.shouldPrimeAccessOnLaunch)
+        let access = ScreenCapturePermission.ensureAccess()
+        switch access {
+        case .skippedNonInteractive, .notPackagedApp:
+            break
+        case .granted, .denied:
+            Issue.record("测试进程申请了屏幕录制")
+        }
+        #expect(!ScreenCapturePermission.primeAccessOnLaunch())
+    }
+}
+
 enum TextLayoutTestFixture {
 
     static func twoParagraphs(mapper: CoordinateMapper) -> TextLayout {

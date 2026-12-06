@@ -4,6 +4,9 @@
 //
 //  LSUIElement（menu bar accessory）启动入口，不建主窗口、不进 Dock。
 //
+//  `--vision-once` 必须最先处理：Vision 子进程和 `swift test` 都会拉起它，
+//  这条路径只做一次识别就退出，不能再去打包或启动 GUI。
+//
 
 import AppKit
 
@@ -18,6 +21,9 @@ if CommandLine.arguments.dropFirst().first == "--vision-once" {
         exit(1)
     }
 }
+
+// 裸二进制转到 .build/PixPin.app。已经在 bundle 里、或测试宿主，会直接返回。
+BundleRelaunch.forwardIfNeeded()
 
 let application = NSApplication.shared
 let delegate = AppDelegate()
