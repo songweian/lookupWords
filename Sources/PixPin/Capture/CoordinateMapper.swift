@@ -2,10 +2,9 @@
 //  CoordinateMapper.swift
 //  PixPin
 //
-//  ⚠️ 共享类型契约（签名部分）。
-//  这里给的是朴素的乘除 scale 实现，足够让工程编译和单测跑起来；
-//  多屏拼接、非整数缩放、镜像显示等边界情况由 capture agent 负责完善，
-//  但 **方法名与参数标签不要改**，overlay 与 ocr 都在调它。
+//  ⚠️ 共享类型契约。方法名与参数标签不要改，覆盖层与裁剪层都在调它。
+//  覆盖的情形：多屏负原点、非整数缩放（125% / 150%）、
+//  宽高比例略有差异的实测缩放、以及贴边裁剪的夹逼。
 //
 
 import CoreGraphics
@@ -16,8 +15,10 @@ import Foundation
 /// 两套坐标系的差别有三处，必须同时处理：
 /// 1. **原点位置**：AppKit 全局坐标以主屏左下角为原点、Y 轴向上；
 ///    `CGImage` 像素缓冲区以图像左上角为原点、Y 轴向下。
-/// 2. **原点偏移**：被抓屏幕的 `logicalFrame.origin` 不一定是 (0, 0)（副屏）。
-/// 3. **缩放比例**：`scale` 用实测值 `pixelWidth / logicalFrame.width`，不要写死 2。
+/// 2. **原点偏移**：被抓屏幕的 `logicalFrame.origin` 不一定是 (0, 0)（副屏可以是负数）。
+/// 3. **缩放比例**：用实测值，不要写死 2。非整数缩放模式下 `pixelWidth / width` 与
+///    `pixelHeight / height` 可能因为取整差了千分之几，所以两个轴各算一次，
+///    这样 `logicalToPixel` 与 `pixelToLogical` 严格互逆。
 public struct CoordinateMapper: Sendable, Hashable {
 
     /// 被抓屏幕在 AppKit 全局坐标里的 frame（逻辑点，左下原点）。
@@ -26,7 +27,7 @@ public struct CoordinateMapper: Sendable, Hashable {
     /// 该屏幕抓帧得到的像素尺寸，取自 `CGImage.width/height`。
     public let pixelSize: CGSize
 
-    /// 物理像素 / 逻辑点的实测比值。
+    /// 物理像素 / 逻辑点的实测比值。调用方传进来的名义值，仅作兜底与对外展示。
     public let scale: CGFloat
 
     public init(logicalFrame: CGRect, pixelSize: CGSize, scale: CGFloat) {
@@ -35,13 +36,44 @@ public struct CoordinateMapper: Sendable, Hashable {
         self.scale = scale
     }
 
+    // MARK: - 实测缩放
+
+    /// `scale` 非法（0、负数、NaN）时的兜底比值。
+    private var fallbackScale: CGFloat {
+        scale.isFinite && scale > 0 ? scale : 1
+    }
+
+    /// 水平方向的实测缩放比 = `pixelSize.width / logicalFrame.width`。
+    public var scaleX: CGFloat {
+        let logical = abs(logicalFrame.width)
+        guard logical > 0, pixelSize.width > 0, pixelSize.width.isFinite else { return fallbackScale }
+        return pixelSize.width / logical
+    }
+
+    /// 垂直方向的实测缩放比 = `pixelSize.height / logicalFrame.height`。
+    public var scaleY: CGFloat {
+        let logical = abs(logicalFrame.height)
+        guard logical > 0, pixelSize.height > 0, pixelSize.height.isFinite else { return fallbackScale }
+        return pixelSize.height / logical
+    }
+
+    /// 像素缓冲区的边界，整数化到不超过实际尺寸。
+    public var pixelBounds: CGRect {
+        CGRect(
+            x: 0,
+            y: 0,
+            width: pixelSize.width.isFinite ? pixelSize.width.rounded(.down) : 0,
+            height: pixelSize.height.isFinite ? pixelSize.height.rounded(.down) : 0
+        )
+    }
+
     // MARK: - 逻辑点 → 物理像素
 
     /// AppKit 全局点（左下原点）→ 像素缓冲区坐标（左上原点）。
     public func logicalToPixel(_ point: CGPoint) -> CGPoint {
         CGPoint(
-            x: (point.x - logicalFrame.minX) * scale,
-            y: (logicalFrame.maxY - point.y) * scale
+            x: (point.x - logicalFrame.minX) * scaleX,
+            y: (logicalFrame.maxY - point.y) * scaleY
         )
     }
 
@@ -49,12 +81,13 @@ public struct CoordinateMapper: Sendable, Hashable {
     ///
     /// 注意 Y 轴翻转后 `minY`/`maxY` 会互换，所以不能对 origin 和 size 分别套用点变换。
     public func logicalToPixel(_ rect: CGRect) -> CGRect {
-        let topLeft = logicalToPixel(CGPoint(x: rect.minX, y: rect.maxY))
+        let standard = rect.standardized
+        let topLeft = logicalToPixel(CGPoint(x: standard.minX, y: standard.maxY))
         return CGRect(
             x: topLeft.x,
             y: topLeft.y,
-            width: rect.width * scale,
-            height: rect.height * scale
+            width: standard.width * scaleX,
+            height: standard.height * scaleY
         )
     }
 
@@ -63,19 +96,20 @@ public struct CoordinateMapper: Sendable, Hashable {
     /// 像素缓冲区坐标（左上原点）→ AppKit 全局点（左下原点）。
     public func pixelToLogical(_ point: CGPoint) -> CGPoint {
         CGPoint(
-            x: logicalFrame.minX + point.x / scale,
-            y: logicalFrame.maxY - point.y / scale
+            x: logicalFrame.minX + point.x / scaleX,
+            y: logicalFrame.maxY - point.y / scaleY
         )
     }
 
     /// 像素缓冲区矩形 → AppKit 全局矩形。
     public func pixelToLogical(_ rect: CGRect) -> CGRect {
-        let bottomLeft = pixelToLogical(CGPoint(x: rect.minX, y: rect.maxY))
+        let standard = rect.standardized
+        let bottomLeft = pixelToLogical(CGPoint(x: standard.minX, y: standard.maxY))
         return CGRect(
             x: bottomLeft.x,
             y: bottomLeft.y,
-            width: rect.width / scale,
-            height: rect.height / scale
+            width: standard.width / scaleX,
+            height: standard.height / scaleY
         )
     }
 
@@ -101,9 +135,19 @@ public struct CoordinateMapper: Sendable, Hashable {
     /// 返回的矩形各边都是整数像素，可以直接喂给 `CGImage.cropping(to:)`。
     /// 实际加到的留白可能小于 `padding`（贴边时），所以调用方必须用返回值的
     /// `origin` 反推真实偏移，而不是假定就是 `padding`。
+    ///
+    /// 矩形完全落在图像外、或图像尺寸非法时返回 `.zero`（不会返回 `.null`，
+    /// 免得调用方把无穷大矩形传进 CoreGraphics）。
     public func clampedPixelRect(_ rect: CGRect, padding: Int) -> CGRect {
-        let bounds = CGRect(origin: .zero, size: pixelSize)
-        let padded = rect.insetBy(dx: -CGFloat(padding), dy: -CGFloat(padding))
-        return padded.intersection(bounds).integral
+        let bounds = pixelBounds
+        guard bounds.width >= 1, bounds.height >= 1 else { return .zero }
+
+        let base = rect.standardized
+        guard !base.isNull, !base.isInfinite else { return .zero }
+
+        let inset = CGFloat(max(0, padding))
+        let padded = base.insetBy(dx: -inset, dy: -inset).integral
+        let clipped = padded.intersection(bounds)
+        return clipped.isNull || clipped.isEmpty ? .zero : clipped
     }
 }
