@@ -15,5 +15,12 @@ Package.resolved
 /*.app
 /build/
 
+# 敏感配置
+.env
+.env.*
+*.pem
+credentials.json
+secrets.*
+
 # macOS
 .DS_Store

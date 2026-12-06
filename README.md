@@ -16,7 +16,8 @@ macOS 定格截图与本地划词。松开鼠标后画面定格，边框和工�
 ```
 Package.swift                 SwiftPM：AppKit 可执行文件
 App/Info.plist                屏幕录制用途说明、LSUIElement、bundle id com.pixpin.ocr
-Scripts/package_app.sh        打成带签名的 .app
+Scripts/package_app.sh        打成带签名的 .app（Xcode Run 也会调用）
+Scripts/reset_screen_capture.sh  开发用：清 TCC 里 com.pixpin.ocr 的屏幕录制记录
 Scripts/download_models.sh    下载 PP-OCRv4 权重到 Models/（校验 SHA256）
 Scripts/fetch_onnxruntime.sh  下载 libonnxruntime.dylib 到 Vendor/
 Sources/CClipper2/            vendored Clipper2 2.0.1（BSL-1.0），导出 offsetPolygon
@@ -70,13 +71,33 @@ Scripts/fetch_onnxruntime.sh      # libonnxruntime.dylib → Vendor/onnxruntime/
 Scripts/download_models.sh        # PP-OCRv4 四个文件 → Models/（约 16MB，逐个校验 SHA256）
 swift test                        # 这时真模型用例也会跑
 
-Scripts/package_app.sh release    # .build/PixPin.app，ad-hoc 签名
+Scripts/package_app.sh release    # 也可以手动打 .build/PixPin.app
 open .build/PixPin.app
 ```
 
-裸 `swift run` 弹不出屏幕录制授权：`NSScreenCaptureUsageDescription` 必须在 bundle 的 Info.plist 里。打包之后到「系统设置 → 隐私与安全性 → 屏幕录制」勾选 PixPin。菜单栏图标是 `text.viewfinder`，也可以从菜单里点「开始截图」。
+Xcode 的 Run 和裸 `swift run` 启动的都是没有 bundle 的二进制。`NSScreenCaptureUsageDescription` 只在 `.app` 里生效，TCC 也不会给这种进程一个稳定的「PixPin」条目。`main` 发现自己不在 `PixPin.app/Contents/MacOS/PixPin` 里时，会调用 `Scripts/package_app.sh debug --binary <当前可执行文件>` 生成 `.build/PixPin.app`（bundle id `com.pixpin.ocr`，ad-hoc 签名），用 Launch Services 拉起它，然后退出裸进程。二进制和 `App/Info.plist` 没变就不会重新签名。`swift test` 和 `PixPin --vision-once` 不会转发。
+
+菜单栏图标是 `text.viewfinder`，也可以从菜单里点「开始截图」。第一次：Run 之后到「系统设置 → 隐私与安全性 → 屏幕录制」勾选 **PixPin**，退出菜单栏里的 PixPin，再 Run 一次（授权要重启应用才生效）。刚勾选仍失败，就删掉该条目再勾一次。Xcode 若也出现在列表里，同样勾上。Xcode 控制台里裸进程会马上以退出码 0 结束，真正在跑的是 `.build/PixPin.app`。
+
+断点调试时，调试器跟不上被拉起的 .app。先 Run 一次生成 `.build/PixPin.app`，然后在 Scheme → Run → Info 里把 Executable 改成这个 .app，并勾选 Debug executable。想临时跳过转发、直接调试裸二进制，在 Scheme 的环境变量里加 `PIXPIN_LAUNCHED_BUNDLE=1`（这样仍然没有稳定的屏幕录制身份）。
 
 模型或 dylib 缺失时定格和工具栏照常，工具栏写明「识别不可用」。
+
+### 开发故障排除（屏幕录制 / TCC）
+
+Xcode 每次 Run 都会重新编译。若 `package_app.sh` **重新 ad-hoc 签名**，可执行文件的 **CDHash** 会变；系统设置里勾着的「PixPin」若绑的是**旧签名**，`CGPreflightScreenCaptureAccess` 会一直为 false，而 `SCShareableContent` 在已有拒绝记录时**不会再弹系统窗**（`kTCCServiceScreenCapture does not allow prompting`）。只删设置里的勾选往往不够，需要清掉 TCC 里整条记录。
+
+`Scripts/package_app.sh` 会对 **PixPin 二进制、Info.plist、entitlements、Vendor ORT dylib** 做 SHA256；没变就**沿用** `.build/PixPin.app` 的签名（CDHash 不变）。只改了 `Models/` 时只同步资源，不重签。`debug` 打包**不加** Hardened Runtime，`release` 才加。
+
+首次进入 `.app` GUI 时会在后台调用一次 `CGRequestScreenCaptureAccess()`（日志里有「已请求屏幕录制授权」），先于应用自己的错误框，方便系统弹窗登记当前 bundle。
+
+反复改代码、勾选仍「无法截取屏幕」时，按顺序做：
+
+1. 在终端执行：`Scripts/reset_screen_capture.sh`（或 `tccutil reset ScreenCapture com.pixpin.ocr`）
+2. **完全退出**菜单栏里的 PixPin（不是只停 Xcode）
+3. Xcode 重新 Run；**第一次启动或点截图**时等系统屏幕录制弹窗，勾选后若仍无效再退出并重开一次
+
+验证签名是否稳定：连续两次 `Scripts/package_app.sh debug`（二进制未变）时，脚本输出的 **CDHash 应相同**。
 
 ## 快捷键
 
@@ -144,7 +165,7 @@ PP-OCRv4 det 权重的训练配置（PaddleOCR `NormalizeImage` 的默认值）�
 3. 可执行文件向上六级目录里的 `Vendor/onnxruntime/lib/`
 4. `@rpath`、dyld 默认搜索、`/opt/homebrew/lib`、`/usr/local/lib`
 
-模型搜索顺序：`PIXPIN_MODELS_DIR` → `.app` 的 `Contents/Resources/Models` → 可执行文件向上六级的 `Models/` → 当前目录的 `Models/`。
+模型搜索顺序：`PIXPIN_MODELS_DIR` → `.app` 的 `Contents/Resources/Models` → 编译期源码路径回退到的仓库根 `Models/` → 可执行文件向上六级的 `Models/` → 当前目录的 `Models/`。Xcode 的产物在 DerivedData，靠源码路径才能找到仓库里的权重。
 
 ## 模型
 
